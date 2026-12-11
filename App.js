@@ -146,6 +146,8 @@ const [monthlyWeeksLoaded, setMonthlyWeeksLoaded] = useState(false);
     const [itemStores, setItemStores] = useState({});
     const [itemStoresLoaded, setItemStoresLoaded] = useState(false);
     const [shoppingCloudLoaded, setShoppingCloudLoaded] = useState(false);
+    const [customShoppingItems, setCustomShoppingItems] = useState([]);
+    const [customShoppingName, setCustomShoppingName] = useState('');
   const [selectedDay, setSelectedDay] = useState(0);
   const [selectedRecipe, setSelectedRecipe] = useState(null);
   const [pickerSlot, setPickerSlot] = useState(null);
@@ -339,7 +341,7 @@ useEffect(() => {
   const loadSharedShopping = async () => {
     const { data, error } = await supabase
       .from('shared_shopping_items')
-      .select('item_key, checked, store')
+      .select('item_key, name, unit, checked, store')
       .eq('household_id', householdId);
 
     if (error) {
@@ -351,13 +353,24 @@ useEffect(() => {
 
     const nextChecked = {};
     const nextStores = {};
+    const nextCustomItems = [];
     (data || []).forEach(row => {
       nextChecked[row.item_key] = !!row.checked;
       if (row.store) nextStores[row.item_key] = row.store;
+      if (row.item_key?.startsWith('custom_')) {
+        nextCustomItems.push({
+          key: row.item_key,
+          name: row.name,
+          unit: row.unit || '',
+          amount: 0,
+          isCustom: true,
+        });
+      }
     });
 
     setCheckedItems(nextChecked);
     setItemStores(nextStores);
+    setCustomShoppingItems(nextCustomItems);
     setShoppingCloudLoaded(true);
   };
 
@@ -391,6 +404,9 @@ useEffect(() => {
             delete next[key];
             return next;
           });
+          if (key.startsWith('custom_')) {
+            setCustomShoppingItems(old => old.filter(item => item.key !== key));
+          }
         } else {
           setCheckedItems(old => ({ ...old, [key]: !!payload.new.checked }));
           setItemStores(old => {
@@ -399,6 +415,20 @@ useEffect(() => {
             else delete next[key];
             return next;
           });
+          if (key.startsWith('custom_')) {
+            setCustomShoppingItems(old => {
+              const item = {
+                key,
+                name: payload.new.name,
+                unit: payload.new.unit || '',
+                amount: 0,
+                isCustom: true,
+              };
+              return old.some(existing => existing.key === key)
+                ? old.map(existing => existing.key === key ? item : existing)
+                : [...old, item];
+            });
+          }
         }
       }
     )
@@ -430,6 +460,81 @@ const saveSharedShoppingItem = async (item, checkedValue, storeValue) => {
 
   if (error) {
     console.log('Chyba při ukládání společného nákupu:', error.message);
+  }
+};
+
+const addCustomShoppingItem = async () => {
+  const name = customShoppingName.trim();
+  if (!name) {
+    Alert.alert('Chybí název', 'Nejdříve napiš, co chceš přidat na nákupní seznam.');
+    return;
+  }
+  if (!householdId || !shoppingCloudLoaded) return;
+
+  const item = {
+    key: `custom_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    name,
+    unit: '',
+    amount: 0,
+    isCustom: true,
+  };
+
+  const { error } = await supabase
+    .from('shared_shopping_items')
+    .upsert({
+      household_id: householdId,
+      item_key: item.key,
+      name: item.name,
+      unit: '',
+      checked: false,
+      store: null,
+      updated_at: new Date().toISOString(),
+    }, { onConflict: 'household_id,item_key' });
+
+  if (error) {
+    Alert.alert('Chyba', `Položku se nepodařilo přidat: ${error.message}`);
+    return;
+  }
+
+  setCustomShoppingItems(old => [...old, item]);
+  setCheckedItems(old => ({ ...old, [item.key]: false }));
+  setCustomShoppingName('');
+};
+
+const removeCustomShoppingItem = async item => {
+  if (!householdId) return;
+
+  setCustomShoppingItems(old => old.filter(existing => existing.key !== item.key));
+  setCheckedItems(old => {
+    const next = { ...old };
+    delete next[item.key];
+    return next;
+  });
+  setItemStores(old => {
+    const next = { ...old };
+    delete next[item.key];
+    return next;
+  });
+
+  const { error } = await supabase
+    .from('shared_shopping_items')
+    .delete()
+    .eq('household_id', householdId)
+    .eq('item_key', item.key);
+
+  if (error) {
+    Alert.alert('Chyba', `Položku se nepodařilo odstranit: ${error.message}`);
+    // Při chybě znovu načteme stav z cloudu, aby se seznam srovnal.
+    const { data } = await supabase
+      .from('shared_shopping_items')
+      .select('item_key, name, unit')
+      .eq('household_id', householdId)
+      .like('item_key', 'custom_%');
+    if (data) {
+      setCustomShoppingItems(data.map(row => ({
+        key: row.item_key, name: row.name, unit: row.unit || '', amount: 0, isCustom: true,
+      })));
+    }
   }
 };
 useEffect(() => {
@@ -773,7 +878,7 @@ useEffect(() => {
     </View>
   );
   // Automatický součet surovin z celého týdenního plánu
-  const shoppingItems = Object.values(
+  const recipeShoppingItems = Object.values(
     [week, ...otherWeeks].flat().reduce((result, day) => {
       mealSlots.forEach(slot => {
         const recipeId = day[slot.id];
@@ -805,7 +910,8 @@ useEffect(() => {
 
       return result;
     }, {})
-    ).sort((a, b) => {
+    );
+  const shoppingItems = [...recipeShoppingItems, ...customShoppingItems].sort((a, b) => {
     const aChecked = !!checkedItems[a.key];
     const bChecked = !!checkedItems[b.key];
 
@@ -1141,8 +1247,20 @@ if (!session) {
             </Text>
 
             <View style={styles.whiteCard}>
+              <Text style={styles.sectionTitle}>Přidat vlastní položku</Text>
+              <TextInput
+                style={styles.input}
+                placeholder="Např. toaletní papír, jar, káva..."
+                value={customShoppingName}
+                onChangeText={setCustomShoppingName}
+                onSubmitEditing={addCustomShoppingItem}
+                returnKeyType="done"
+              />
+              <TouchableOpacity style={styles.primaryButton} onPress={addCustomShoppingItem}>
+                <Text style={styles.primaryButtonText}>+ Přidat na seznam</Text>
+              </TouchableOpacity>
               <Text style={styles.sectionTitle}>
-                Celkem surovin: {shoppingItems.length}
+                Celkem položek: {shoppingItems.length}
               </Text>
 
               {shoppingItems.length === 0 ? (
@@ -1159,6 +1277,10 @@ shoppingItems.map(item => {
       key={item.key}
       style={styles.ingredientRow}
       onPress={() => {
+        if (item.isCustom) {
+          removeCustomShoppingItem(item);
+          return;
+        }
         const nextChecked = !checked;
         setCheckedItems(old => ({ ...old, [item.key]: nextChecked }));
         saveSharedShoppingItem(item, nextChecked, itemStores[item.key] || null);
@@ -1182,12 +1304,14 @@ shoppingItems.map(item => {
         </Text>
       </View>
 
-      <Text style={[
-        styles.amount,
-        checked && styles.shoppingCheckedText
-      ]}>
-        {Number(item.amount.toFixed(2))} {item.unit}
-      </Text>      
+      {!item.isCustom && (
+        <Text style={[
+          styles.amount,
+          checked && styles.shoppingCheckedText
+        ]}>
+          {Number(item.amount.toFixed(2))} {item.unit}
+        </Text>
+      )}
 <View style={styles.storeButtons}>
   {[
     { id: 'Globus', letter: 'G', color: '#F59E0B' },
@@ -1203,7 +1327,8 @@ shoppingItems.map(item => {
           { borderColor: store.color },
           selected && { backgroundColor: store.color }
         ]}
-        onPress={() => {
+        onPress={event => {
+          event.stopPropagation();
           const nextStore = selected ? null : store.id;
           setItemStores(old => ({ ...old, [item.key]: nextStore }));
           saveSharedShoppingItem(item, checked, nextStore);
