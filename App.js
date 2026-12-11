@@ -537,6 +537,47 @@ const removeCustomShoppingItem = async item => {
     }
   }
 };
+
+// Hromadné odznačení všech běžných položek a synchronizace mezi členy domácnosti.
+const uncheckAllShoppingItems = async () => {
+  const itemsToUncheck = shoppingItems.filter(
+    item => !item.isCustom && checkedItems[item.key]
+  );
+
+  if (itemsToUncheck.length === 0) return;
+
+  setCheckedItems(old => {
+    const next = { ...old };
+    itemsToUncheck.forEach(item => {
+      next[item.key] = false;
+    });
+    return next;
+  });
+
+  const results = await Promise.all(
+    itemsToUncheck.map(item =>
+      supabase
+        .from('shared_shopping_items')
+        .upsert({
+          household_id: householdId,
+          item_key: item.key,
+          name: item.name,
+          unit: item.unit,
+          checked: false,
+          store: itemStores[item.key] || null,
+          updated_at: new Date().toISOString(),
+        }, { onConflict: 'household_id,item_key' })
+    )
+  );
+
+  const failed = results.some(result => result.error);
+  if (failed) {
+    Alert.alert(
+      'Upozornění',
+      'Některé položky se nepodařilo synchronizovat. Zkontroluj připojení k internetu.'
+    );
+  }
+};
 useEffect(() => {
   if (!weekLoaded || !cloudWeekLoaded || !monthlyWeeksLoaded || !session?.user?.id || !householdId) return;
 
@@ -1259,9 +1300,21 @@ if (!session) {
               <TouchableOpacity style={styles.primaryButton} onPress={addCustomShoppingItem}>
                 <Text style={styles.primaryButtonText}>+ Přidat na seznam</Text>
               </TouchableOpacity>
-              <Text style={styles.sectionTitle}>
-                Celkem položek: {shoppingItems.length}
-              </Text>
+              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 8, marginBottom: 8 }}>
+                <Text style={styles.sectionTitle}>
+                  Celkem položek: {shoppingItems.length}
+                </Text>
+                {shoppingItems.some(item => !item.isCustom && checkedItems[item.key]) && (
+                  <TouchableOpacity
+                    onPress={uncheckAllShoppingItems}
+                    style={{ paddingHorizontal: 12, paddingVertical: 9, borderRadius: 9, backgroundColor: '#EAF3FC' }}
+                  >
+                    <Text style={{ color: '#1769C2', fontWeight: 'bold', fontSize: 12 }}>
+                      Odznačit vše
+                    </Text>
+                  </TouchableOpacity>
+                )}
+              </View>
 
               {shoppingItems.length === 0 ? (
                 <Text style={styles.muted}>
